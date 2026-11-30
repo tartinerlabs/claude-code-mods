@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/tartinerlabs/claude-code-mods/compare/v0.23.0...v0.24.0) (2026-11-30)
+
+
+### Features
+
+* **package-manager:** enforce strict release age in pnpm ([6392424](https://github.com/tartinerlabs/claude-code-mods/commit/639242444c2f23d02f22c68ccdb8a7db1358f0be))
+
 ## [0.23.0](https://github.com/tartinerlabs/claude-code-mods/compare/v0.22.0...v0.23.0) (2026-11-24)
 
 
