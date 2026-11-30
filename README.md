@@ -112,11 +112,13 @@ It also guards the supply-chain settings of pnpm, npm, yarn, bun and uv, which a
 | Guard | What Claude can't do |
 | --- | --- |
 | Release age | Shorten the wait before new versions install, or let a package skip it: `minimumReleaseAge`, `min-release-age`, `npmMinimalAgeGate`, `exclude-newer` and their exclude lists |
+| Strict release age | Run a pnpm install, add, update or `dlx` outside strict mode, where pnpm installs a too-new version anyway and adds it to `minimumReleaseAgeExclude` itself. Unless `pnpm-workspace.yaml` sets `minimumReleaseAge` or `minimumReleaseAgeStrict: true`, the command must pass `--config.minimum-release-age-strict=true` |
+| Audit fixes | Run `pnpm audit --fix` in any form: it writes overrides and excludes too-new patches |
 | Install scripts | Let a package run its build scripts: `allowBuilds`, `dangerouslyAllowAllBuilds`, `pnpm approve-builds`, `ignore-scripts`, `allowScripts`, `enableScripts`, `trustedDependencies`, `bun pm trust` |
 | Overrides | Force a dependency's version: `overrides`, `resolutions`, `pnpm.overrides`, `override-dependencies` |
 | Lockfiles | Edit `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`, `uv.lock` and the rest by hand |
 
-A global install (`npm i -g`, `pnpm add -g`, `yarn global add`, `uv tool install`, `pipx install`, `pip install --user`) isn't refused: it goes to you as a permission prompt, even where a rule would allow the command, since it changes the machine rather than the project. The `globalManager` option names the manager Claude must use for them, like `pnpm, uv`: a global install with another manager is stopped with the command to run instead (`npm i -g typescript` becomes `pnpm add -g typescript`), and the preferred one still asks you.
+A global install (`npm i -g`, `pnpm add -g`, `yarn global add`, `uv tool install`, `pipx install`, `pip install --user`) isn't refused: it goes to you as a permission prompt, even where a rule would allow the command, since it changes the machine rather than the project. The `globalManager` option names the manager Claude must use for them, like `pnpm, uv`: a global install with another manager is stopped with the command to run instead (`npm i -g typescript` becomes `pnpm --config.minimum-release-age-strict=true add -g typescript`), and the preferred one still asks you.
 
 The guards apply however the change is made:
 

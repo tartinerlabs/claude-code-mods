@@ -14,13 +14,17 @@ import {
   guardReason,
   isBypassingWrapper,
   isOffending,
+  isStrictIn,
   jsonEntriesOf,
   lockfileOf,
   parseFallbacks,
   parseGlobalManagers,
+  passesStrict,
   reason,
+  resolvesVersions,
   secondsOf,
   segments,
+  strictReason,
   weakenings,
   wrapperReason,
 } from './hooks/register'
@@ -224,6 +228,24 @@ describe('commandWeakenings', () => {
     expect(changes('npm pkg set trustedDependencies[0]=esbuild')).toEqual(['scripts: runs npm pkg set trustedDependencies[0]'])
   })
 
+  it('should stop pnpm audit --fix: it writes overrides and too-new excludes', () => {
+    expect(changes('pnpm audit --fix')).toEqual([
+      'overrides: runs pnpm audit --fix, which writes overrides',
+      'release-age: runs pnpm audit --fix, which adds too-new patches to minimumReleaseAgeExclude',
+    ])
+    expect(changes('pnpm audit --fix=override --prod')).toHaveLength(2)
+    expect(changes('pnpm audit --fix=update')).toEqual(['release-age: runs pnpm audit --fix, which adds too-new patches to minimumReleaseAgeExclude'])
+    expect(changes('pnpm audit --fix update')).toHaveLength(1)
+    expect(changes('pnpm audit --json')).toEqual([])
+  })
+
+  it('should let pnpm strict release-age mode through, as a flag or a variable', () => {
+    expect(changes('pnpm --config.minimum-release-age-strict=true add react')).toEqual([])
+    expect(changes('pnpm_config_minimum_release_age_strict=true pnpm update')).toEqual([])
+    expect(changes('pnpm add react --config.minimum-release-age-strict=false')).toEqual(['release-age: passes --config.minimum-release-age-strict'])
+    expect(changes('PNPM_CONFIG_MINIMUM_RELEASE_AGE_STRICT=false pnpm install')).toEqual(['release-age: sets PNPM_CONFIG_MINIMUM_RELEASE_AGE_STRICT'])
+  })
+
   it('should leave global installs to the permission prompt rather than stopping them', () => {
     expect(changes('npm i -g typescript')).toEqual([])
   })
@@ -246,6 +268,37 @@ describe('commandWeakenings', () => {
     expect(changes('npm ls -g')).toEqual([])
     expect(changes('npx tsc --noEmit')).toEqual([])
     expect(changes('uv tool run ruff check')).toEqual([])
+  })
+})
+
+describe('strict release age', () => {
+  it('should find the pnpm commands that resolve versions', () => {
+    for (const command of ['pnpm', 'pnpm install', 'pnpm i', 'pnpm add react', 'pnpm --filter web add react', 'pnpm -C app update', 'pnpm up -L', 'pnpm dlx create-vite', 'pnpx tsx']) {
+      expect(resolvesVersions(segments(command)[0]!.words)).toBe(true)
+    }
+
+    for (const command of ['pnpm --version', 'pnpm run build', 'pnpm exec tsc', 'pnpm test', 'pnpm --filter add build', 'pnpm remove react', 'npm install']) {
+      expect(resolvesVersions(segments(command)[0]!.words)).toBe(false)
+    }
+  })
+
+  it('should see strict mode turned on for one run', () => {
+    expect(passesStrict(segments('pnpm --config.minimum-release-age-strict=true add react')[0]!)).toBe(true)
+    expect(passesStrict(segments('env pnpm_config_minimum_release_age_strict=true pnpm install')[0]!)).toBe(true)
+    expect(passesStrict(segments('pnpm add react --config.minimum-release-age-strict=false')[0]!)).toBe(false)
+    expect(passesStrict(segments('pnpm add react')[0]!)).toBe(false)
+  })
+
+  it('should read strict mode from pnpm-workspace.yaml, on by default once minimumReleaseAge is set', () => {
+    expect(isStrictIn('minimumReleaseAgeStrict: true\n')).toBe(true)
+    expect(isStrictIn('minimumReleaseAge: 1440\n')).toBe(true)
+    expect(isStrictIn('minimumReleaseAge: 1440\nminimumReleaseAgeStrict: false\n')).toBe(false)
+    expect(isStrictIn('packages:\n  - apps/*\n')).toBe(false)
+    expect(isStrictIn('')).toBe(false)
+  })
+
+  it('should hand back the command with strict mode on', () => {
+    expect(strictReason(['pnpm', 'dlx', 'create-vite', 'app'])).toContain('Run `pnpm --config.minimum-release-age-strict=true dlx create-vite app` instead.')
   })
 })
 
@@ -277,7 +330,7 @@ describe('globalInstalls', () => {
 describe('globalManagerReason', () => {
   it('should give the global install of the preferred manager in place of another', () => {
     expect(globalManagerReason(['npm', 'i', '-g', 'typescript'], 'pnpm')).toBe(
-      'package-manager: global installs here use pnpm, not npm. Run `pnpm add -g typescript` instead.',
+      'package-manager: global installs here use pnpm, not npm. Run `pnpm --config.minimum-release-age-strict=true add -g typescript` instead.',
     )
     expect(globalManagerReason(['yarn', 'global', 'add', 'serve'], 'bun')).toBe(
       'package-manager: global installs here use bun, not yarn. Run `bun add -g serve` instead.',
@@ -537,6 +590,25 @@ describe('the hooks', () => {
   })
 
 
+  it('should stop pnpm installs until the release-age gate is strict', async ($, on) => {
+    const files: Record<string, string> = { '/plain/pnpm-workspace.yaml': 'packages:\n  - apps/*\n', '/gated/pnpm-workspace.yaml': 'minimumReleaseAge: 4320\n' }
+
+    on('session.cwd', () => ({ value: '/plain/apps/web' }))
+    on('fs.list', (_, e) => ({
+      value: ['/plain', '/gated'].includes(e.path) ? [{ name: 'pnpm-lock.yaml' }, { name: 'pnpm-workspace.yaml' }, { name: '.git' }] : [],
+    }))
+    on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+    on('tool.call', () => ({ result: {} }))
+
+    expect((await $.tool.call({ tool: 'Bash', command: 'pnpm add react' })).deny).toContain(
+      'Run `pnpm --config.minimum-release-age-strict=true add react` instead.',
+    )
+    expect((await $.tool.call({ tool: 'Bash', command: 'pnpm --config.minimum-release-age-strict=true add react' })).deny).toBeUndefined()
+    expect((await $.tool.call({ tool: 'Bash', command: 'pnpm run build' })).deny).toBeUndefined()
+    expect((await $.tool.call({ tool: 'Bash', command: 'cd /gated && pnpm update' })).deny).toBeUndefined()
+    expect((await $.tool.call({ tool: 'Bash', command: 'cd /gated && pnpm add -g tsx' })).deny).toContain('strict release-age mode')
+  })
+
   it('should ask the user before a global install, even where a rule allows it', async ($, on) => {
     on('tool.check', () => ({ decision: 'allow' }))
 
@@ -560,9 +632,9 @@ describe('the hooks', () => {
     on('tool.call', () => ({ result: {} }))
 
     expect((await $.tool.call({ tool: 'Bash', command: 'npm i -g typescript' })).deny).toBe(
-      'package-manager: global installs here use pnpm, not npm. Run `pnpm add -g typescript` instead.',
+      'package-manager: global installs here use pnpm, not npm. Run `pnpm --config.minimum-release-age-strict=true add -g typescript` instead.',
     )
-    expect((await $.tool.call({ tool: 'Bash', command: 'pnpm add -g typescript' })).deny).toBeUndefined()
+    expect((await $.tool.call({ tool: 'Bash', command: 'pnpm --config.minimum-release-age-strict=true add -g typescript' })).deny).toBeUndefined()
   })
 
   it('should put a global install to the user rather than the auto-mode classifier', async ($, on) => {
