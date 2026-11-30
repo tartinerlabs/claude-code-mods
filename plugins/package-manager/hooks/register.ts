@@ -492,6 +492,47 @@ const GATE_ENV: Array<[RegExp, Topic]> = [
   [/^(YARN_ENABLE_SCRIPTS|UV_NO_BUILD)$/, 'scripts'],
 ]
 
+// Turning pnpm's strict release-age mode on for one run tightens the gate, so it is no weakening.
+const STRICT_FLAG = /^--config\.minimum-?release-?age-?strict=true$/i
+const STRICT_ENV = /^pnpm_config_minimum_release_age_strict=true$/i
+
+// pnpm subcommands that resolve versions, so a too-new one can come in.
+const RESOLVING = new Set(['add', 'install', 'i', 'update', 'up', 'upgrade', 'dlx'])
+
+// pnpm options that take the next word as their value.
+const VALUED = new Set(['--filter', '-F', '--dir', '-C', '--reporter', '--loglevel'])
+
+/** Whether a pnpm command, by its words, resolves versions: installs, updates and one-off tools. */
+export const resolvesVersions = (words: readonly string[]): boolean => {
+  const [program, ...args] = words
+
+  if (program === 'pnpx') return true
+  if (program !== 'pnpm') return false
+
+  const sub = args.find((arg, i) => !arg.startsWith('-') && !VALUED.has(args[i - 1] ?? ''))
+
+  return sub === undefined ? !args.some(arg => ABOUT.has(arg)) : RESOLVING.has(sub)
+}
+
+/** Whether a command turns pnpm's strict release-age mode on for its own run. */
+export const passesStrict = ({ assigns, words }: Segment): boolean => words.some(word => STRICT_FLAG.test(word)) || assigns.some(word => STRICT_ENV.test(word))
+
+/**
+ * Whether a `pnpm-workspace.yaml` makes the release-age gate strict: set
+ * outright, or on by default because `minimumReleaseAge` is set explicitly.
+ */
+export const isStrictIn = (text: string): boolean => {
+  const strict = valueOf(text, 'minimumReleaseAgeStrict')
+
+  return strict === undefined ? valueOf(text, 'minimumReleaseAge') !== undefined : strict === 'true'
+}
+
+/** The reason a pnpm command is stopped until it runs in strict release-age mode, with the command to run. */
+export const strictReason = (raw: readonly string[]): string =>
+  `package-manager: pnpm isn't in strict release-age mode here, so a version younger than minimumReleaseAge would still install and pnpm would add it to minimumReleaseAgeExclude itself. ` +
+  `Run \`${[raw[0], '--config.minimum-release-age-strict=true', ...raw.slice(1)].join(' ')}\` instead. ` +
+  "If it fails because no version is old enough, pick the newest version past the gate or tell the user which package is held back and when it clears; never work around the gate. Making it strict for the whole project (minimumReleaseAgeStrict: true in pnpm-workspace.yaml) is the user's call."
+
 // Subcommands that only read what is installed globally.
 const GLOBAL_READS = new Set(['ls', 'list', 'outdated', 'root', 'bin', 'dir', 'view', 'info', 'why'])
 
@@ -509,7 +550,8 @@ export const commandWeakenings = (command: string): Weakening[] => {
   const found: Weakening[] = []
 
   for (const { assigns, words } of segments(command)) {
-    for (const name of [...assigns, ...words].map(word => word.match(/^(\w+)=/)?.[1])) {
+    for (const word of [...assigns, ...words]) {
+      const name = STRICT_ENV.test(word) ? undefined : word.match(/^(\w+)=/)?.[1]
       const topic = name === undefined ? undefined : GATE_ENV.find(([pattern]) => pattern.test(name))?.[1]
 
       if (topic !== undefined) found.push({ topic, change: `sets ${name}` })
@@ -521,6 +563,8 @@ export const commandWeakenings = (command: string): Weakening[] => {
 
     for (const arg of args) {
       const flag = arg.split('=')[0]!
+
+      if (STRICT_FLAG.test(arg)) continue
       const topic = Object.hasOwn(GATE_FLAGS, flag) ? GATE_FLAGS[flag] : flag.startsWith('--config.') ? topicOfKey(flag.slice(9)) : undefined
 
       if (topic !== undefined) found.push({ topic, change: `passes ${flag}` })
@@ -545,6 +589,16 @@ export const commandWeakenings = (command: string): Weakening[] => {
     }
 
     if (program === 'pnpm' && args[0] === 'approve-builds') found.push({ topic: 'scripts', change: 'runs pnpm approve-builds' })
+
+    // `pnpm audit --fix` writes overrides, and every form of it writes minimumReleaseAgeExclude entries.
+    const fix = args[0] === 'audit' ? args.findIndex(arg => arg === '--fix' || arg.startsWith('--fix=')) : -1
+
+    if (program === 'pnpm' && fix !== -1) {
+      const mode = args[fix]!.split('=')[1] ?? args[fix + 1]
+
+      if (mode !== 'update') found.push({ topic: 'overrides', change: 'runs pnpm audit --fix, which writes overrides' })
+      found.push({ topic: 'release-age', change: 'runs pnpm audit --fix, which adds too-new patches to minimumReleaseAgeExclude' })
+    }
     if (program === 'bun' && args[0] === 'pm' && args[1] === 'trust') found.push({ topic: 'scripts', change: 'runs bun pm trust' })
   }
 
@@ -578,7 +632,7 @@ const globalSegments = (command: string): string[][] =>
 /** The command each manager installs a tool globally with. */
 const GLOBAL_INSTALL: Record<string, string> = {
   npm: 'npm install -g',
-  pnpm: 'pnpm add -g',
+  pnpm: 'pnpm --config.minimum-release-age-strict=true add -g',
   yarn: 'yarn global add',
   bun: 'bun add -g',
   uv: 'uv tool install',
@@ -979,7 +1033,8 @@ export const register: Register = (on, options) => {
     const known = new Map<string, Detected | undefined>()
     let dir = await $.session.cwd()
 
-    for (const { words, raw } of segments(e.command)) {
+    for (const segment of segments(e.command)) {
+      const { words, raw } = segment
       const [word, sub] = words
 
       if (word === 'cd' && raw[1] !== undefined && unquote(raw[1]) !== '') dir = within(dir, unquote(raw[1]))
@@ -988,27 +1043,37 @@ export const register: Register = (on, options) => {
       const ecosystem = ecosystemOf(word)
 
       if (ecosystem === undefined) continue
-      if (globalManagers.has(ecosystem) && globalInstalls(raw.join(' ')).length > 0) continue
+
+      const isGlobal = globalInstalls(raw.join(' ')).length > 0
       const key = `${ecosystem} ${dir}`
 
-      if (!known.has(key)) {
-        const fallback = fallbacks.get(ecosystem)
-        const detected = await detectWithWrapper($, ecosystem, dir)
+      if (!(isGlobal && globalManagers.has(ecosystem))) {
+        if (!known.has(key)) {
+          const fallback = fallbacks.get(ecosystem)
+          const detected = await detectWithWrapper($, ecosystem, dir)
 
-        known.set(key, detected ?? (fallback === undefined ? undefined : { ecosystem, manager: fallback, source: 'your fallback setting' }))
+          known.set(key, detected ?? (fallback === undefined ? undefined : { ecosystem, manager: fallback, source: 'your fallback setting' }))
+        }
+
+        const detected = known.get(key)
+
+        if (detected !== undefined && isOffending(detected.manager, word, sub)) {
+          const tool = ecosystem === 'node' && nodeAction(raw)?.kind === 'tool' ? nodeAction(raw)!.args.find(arg => !arg.startsWith('-')) : undefined
+          const isLocal = tool !== undefined && (await hasLocalBin($, tool, dir))
+
+          return { deny: reason(word, detected, equivalent(ecosystem, detected.manager, raw, () => isLocal)) }
+        }
+
+        if (detected !== undefined && isBypassingWrapper(detected, word, sub)) return { deny: wrapperReason(raw, detected) }
       }
 
-      const detected = known.get(key)
+      // A global install reads no workspace config, so only the flag makes it strict.
+      if (resolvesVersions(words) && !passesStrict(segment)) {
+        const workspace = isGlobal ? undefined : await findUp($, 'pnpm-workspace.yaml', dir)
+        const strict = workspace !== undefined && isStrictIn(await readText($, workspace))
 
-      if (detected === undefined) continue
-      if (isOffending(detected.manager, word, sub)) {
-        const tool = ecosystem === 'node' && nodeAction(raw)?.kind === 'tool' ? nodeAction(raw)!.args.find(arg => !arg.startsWith('-')) : undefined
-        const isLocal = tool !== undefined && (await hasLocalBin($, tool, dir))
-
-        return { deny: reason(word, detected, equivalent(ecosystem, detected.manager, raw, () => isLocal)) }
+        if (!strict) return { deny: strictReason(raw) }
       }
-
-      if (isBypassingWrapper(detected, word, sub)) return { deny: wrapperReason(raw, detected) }
     }
 
     return next(e)
